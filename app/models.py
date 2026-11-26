@@ -102,6 +102,70 @@ class CheckResponse(BaseModel):
     high_c: Decimal
 
 
+class TraceQueryIn(BaseModel):
+    """Body for the retroactive impact query (POST variant).
+
+    ``check_id`` / ``sample_id`` are canonical; a few descriptive aliases are
+    accepted for convenience.
+    """
+
+    model_config = {"extra": "ignore"}
+
+    check_id: Optional[StrictInt] = None
+    sample_id: Optional[StrictInt] = None
+    check_order_id: Optional[StrictInt] = None
+    check_sheet_id: Optional[StrictInt] = None
+
+    def resolved_check_id(self) -> Optional[int]:
+        return (
+            self.check_id
+            if self.check_id is not None
+            else (
+                self.check_order_id
+                if self.check_order_id is not None
+                else self.check_sheet_id
+            )
+        )
+
+
+class TraceDifferenceItem(BaseModel):
+    version: int = Field(..., description="Check/supply version where supply differed")
+    sample_id: int
+    actual_temperature_c: Optional[float] = Field(
+        None, description="Temperature actually supplied; null when not supplied"
+    )
+    assumed_temperature_c: Optional[float] = Field(
+        None, description="Temperature under the never-submitted assumption; null if unsupplied"
+    )
+    hypothetical_temperature_c: Optional[float] = Field(
+        None, description="Alias of assumed_temperature_c"
+    )
+
+
+class TraceResponse(BaseModel):
+    batch_id: str
+    check_id: int
+    sample_id: int
+    wrong_sample_id: int
+    start_version: int = Field(..., description="Version that stored the wrong sheet")
+    from_version: int = Field(..., description="Alias of start_version")
+    correction_version: Optional[int] = Field(
+        None, description="First later check correcting the wrong sheet's sample"
+    )
+    end_version: int = Field(..., description="Last compared version (correction-1 or upper_version)")
+    to_version: int = Field(..., description="Alias of end_version")
+    upper_version: int = Field(
+        ..., description="Pinned version upper bound read by this query; newer commits are excluded"
+    )
+    version: int = Field(..., description="Alias of upper_version, mirroring the supply 'version' field")
+    snapshot_version: int = Field(..., description="Alias of upper_version")
+    version_upper_bound: int = Field(..., description="Alias of upper_version")
+    difference_count: int
+    differences: List[TraceDifferenceItem]
+    affected_versions: List[TraceDifferenceItem]
+    affected_version_numbers: List[int]
+
+
 def validate_interval(payload: CheckIn) -> tuple[Decimal, Decimal]:
     try:
         return parse_decimal_interval(payload.low_c, payload.high_c)

@@ -5,7 +5,7 @@ from __future__ import annotations
 from contextlib import asynccontextmanager
 from typing import Optional
 
-from fastapi import Depends, FastAPI, HTTPException, Query, status
+from fastapi import Body, Depends, FastAPI, HTTPException, Query, status
 from sqlite3 import Connection
 
 from . import db
@@ -18,10 +18,13 @@ from .models import (
     CheckResponse,
     PendingItem,
     SupplyResponse,
+    TraceQueryIn,
+    TraceResponse,
     WithdrawnItem,
     validate_interval,
 )
 from .services import diff_snapshots, evaluate_batch, snapshot_map
+from .traceback import centi_to_temperature_c, trace_impact
 
 
 @asynccontextmanager
@@ -262,3 +265,185 @@ def get_supply(
         response.withdrawn = [WithdrawnItem(**item) for item in withdrawn_dicts]
 
     return response
+
+
+def _build_trace_payload(result) -> dict:
+    """Serialize a TraceResult into the documented trace response."""
+    differences: list[dict] = []
+    for item in result.differences:
+        actual = centi_to_temperature_c(item.actual_centi)
+        assumed = centi_to_temperature_c(item.assumed_centi)
+        differences.append(
+            {
+                "version": item.version,
+                "sample_id": result.sample_id,
+                "actual_temperature_c": actual,
+                "assumed_temperature_c": assumed,
+                "hypothetical_temperature_c": assumed,
+            }
+        )
+
+    return {
+        "batch_id": result.batch_id,
+        "check_id": result.check_id,
+        "sample_id": result.sample_id,
+        "wrong_sample_id": result.wrong_sample_id,
+        "start_version": result.start_version,
+        "from_version": result.start_version,
+        "correction_version": result.correction_version,
+        "end_version": result.end_version,
+        "to_version": result.end_version,
+        # Pinned read snapshot: the query's version upper bound. Checks
+        # committed after this read are never mixed in.
+        "upper_version": result.upper_version,
+        "version": result.upper_version,
+        "snapshot_version": result.upper_version,
+        "version_upper_bound": result.upper_version,
+        "difference_count": len(differences),
+        "differences": differences,
+        # Same detail list under the domain phrase "affected versions".
+        "affected_versions": differences,
+        # Compact direct answer to "which supply versions were affected".
+        "affected_version_numbers": [item["version"] for item in differences],
+    }
+
+
+def _run_trace(
+    conn: Connection,
+    batch_id: str,
+    check_id: Optional[int],
+    sample_id: Optional[int],
+):
+    if check_id is None or sample_id is None:
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "error": "missing_parameter",
+                "message": "check_id and sample_id are required",
+            },
+        )
+
+    if db.get_batch(conn, batch_id) is None:
+        raise HTTPException(status_code=404, detail="batch not found")
+
+    # Pin the version upper bound first, then read only checks <= that bound:
+    # concurrent commits with higher versions cannot enter this trace.
+    upper_version = db.current_version(conn, batch_id)
+    checks = db.get_checks(conn, batch_id, max_version=upper_version)
+
+    wrong_check = next(
+        (check for check in checks if check.check_id == check_id), None
+    )
+    if wrong_check is None:
+        # Unknown check id, or a check sheet that belongs to another batch.
+        raise HTTPException(
+            status_code=404,
+            detail={
+                "error": "check_not_found_in_batch",
+                "batch_id": batch_id,
+                "check_id": check_id,
+            },
+        )
+
+    if not db.sample_exists(conn, batch_id, sample_id):
+        raise HTTPException(
+            status_code=404,
+            detail={
+                "error": "sample_not_found_in_batch",
+                "batch_id": batch_id,
+                "sample_id": sample_id,
+            },
+        )
+
+    records = db.get_records(conn, batch_id)
+    result = trace_impact(
+        batch_id=batch_id,
+        records=records,
+        checks=checks,
+        wrong_check=wrong_check,
+        target_sample_id=sample_id,
+        upper_version=upper_version,
+    )
+    return _build_trace_payload(result)
+
+
+@app.get(
+    "/api/batches/{batch_id}/checks/{check_id}/trace",
+    response_model=TraceResponse,
+    tags=["trace"],
+    summary="Retroactive impact trace (check id in path)",
+)
+def trace_nested_get(
+    batch_id: str,
+    check_id: int,
+    sample_id: int = Query(..., description="Sampling number to trace"),
+    conn: Connection = Depends(get_conn),
+):
+    """Nested variant: the check-sheet id is part of the path."""
+    return _run_trace(conn, batch_id, check_id, sample_id)
+
+
+def trace_post(
+    batch_id: str,
+    check_id: Optional[int] = Query(default=None),
+    sample_id: Optional[int] = Query(default=None),
+    payload: Optional[TraceQueryIn] = Body(default=None),
+    conn: Connection = Depends(get_conn),
+):
+    """POST variant of the retroactive impact query (read-only).
+
+    IDs may come from the JSON body or from query parameters, so both
+    ``POST /trace`` with a body and ``POST /trace?check_id=&sample_id=`` work.
+    """
+    resolved_check_id = check_id
+    resolved_sample_id = sample_id
+    if payload is not None:
+        if resolved_check_id is None:
+            resolved_check_id = payload.resolved_check_id()
+        if resolved_sample_id is None:
+            resolved_sample_id = payload.sample_id
+    return _run_trace(conn, batch_id, resolved_check_id, resolved_sample_id)
+
+
+def trace_get(
+    batch_id: str,
+    check_id: Optional[int] = Query(default=None),
+    sample_id: Optional[int] = Query(default=None),
+    check_order_id: Optional[int] = Query(default=None),
+    check_sheet_id: Optional[int] = Query(default=None),
+    conn: Connection = Depends(get_conn),
+):
+    resolved_check_id = check_id
+    if resolved_check_id is None:
+        resolved_check_id = check_order_id
+    if resolved_check_id is None:
+        resolved_check_id = check_sheet_id
+    return _run_trace(conn, batch_id, resolved_check_id, sample_id)
+
+
+# Canonical route plus a few descriptive path aliases, shared handlers.
+for _path in (
+    "/api/batches/{batch_id}/trace",
+    "/api/batches/{batch_id}/traceback",
+    "/api/batches/{batch_id}/retro",
+    "/api/batches/{batch_id}/retro-check",
+    "/api/batches/{batch_id}/recheck",
+    "/api/batches/{batch_id}/impact",
+    "/api/batches/{batch_id}/affected-versions",
+):
+    app.add_api_route(
+        _path,
+        trace_get,
+        methods=["GET"],
+        response_model=TraceResponse,
+        tags=["trace"],
+        summary="Retroactive supply-impact trace for an erroneous check sheet",
+    )
+    app.add_api_route(
+        _path,
+        trace_post,
+        methods=["POST"],
+        response_model=TraceResponse,
+        tags=["trace"],
+        summary="Retroactive supply-impact trace (JSON body, read-only)",
+    )

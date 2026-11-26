@@ -22,8 +22,10 @@ echo "== supply before any check (nothing can be released yet) =="
 curl -sS "$BASE/api/batches/$BID/supply" | j
 
 echo "== check #1: sample 2 field-measured interval 0.20..0.30 C, seen_version 0 =="
-curl -sS -X POST "$BASE/api/batches/$BID/checks" -H 'Content-Type: application/json' \
-  -d '{"sample_id":2,"low_c":"0.20","high_c":"0.30","seen_version":0}' | j
+CHECK1="$(curl -sS -X POST "$BASE/api/batches/$BID/checks" -H 'Content-Type: application/json' \
+  -d '{"sample_id":2,"low_c":"0.20","high_c":"0.30","seen_version":0}')"
+echo "$CHECK1" | j
+WRONG_ID="$(printf '%s' "$CHECK1" | python3 -c 'import sys,json; print(json.load(sys.stdin)["check_id"])')"
 
 echo "== full supply at version 1 =="
 curl -sS "$BASE/api/batches/$BID/supply" | j
@@ -45,3 +47,15 @@ curl -sS -X POST "$BASE/api/batches/$BID/checks" -H 'Content-Type: application/j
   -d '{"sample_id":2,"low_c":"9.00","high_c":"9.50","seen_version":2}' | j
 curl -sS -o /dev/null -w 'supply now returns HTTP %{http_code} (check_conflict)\n' \
   "$BASE/api/batches/$BID/supply"
+
+echo "== trace impact of check #1 (id=$WRONG_ID) on sample 2 =="
+echo "   range stops before its v3 correction; null = not supplied on that side"
+curl -sS "$BASE/api/batches/$BID/trace?check_id=$WRONG_ID&sample_id=2" | j
+
+echo "== trace via POST JSON body =="
+curl -sS -X POST "$BASE/api/batches/$BID/trace" -H 'Content-Type: application/json' \
+  -d "{\"check_id\":$WRONG_ID,\"sample_id\":2}" | j
+
+echo "== trace rejects a sample outside the batch -> 404 =="
+curl -sS -o /dev/null -w 'HTTP %{http_code}\n' \
+  "$BASE/api/batches/$BID/trace?check_id=$WRONG_ID&sample_id=999999"
